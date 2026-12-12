@@ -17043,13 +17043,29 @@ static void emit_bridge_decl(Compiler *c, int tmi, int callee, Buf *b) {
   buf_printf(b, " %s(sp_%s %sself%s);\n", mc_method(c, m), c->classes[callee].c_name,
              comp_ty_value_obj(c, ty_object(callee)) ? "" : "*", bridge_blk_param(c, tmi));
 }
-/* The arguments after self a bridge passes callee `tmi`: each optional
-   parameter's default, then no block (emit_conv_dflt_args) */
-static const char *bridge_call_args(Compiler *c, int tmi) {
-  static Buf a;
-  a.len = 0;
-  emit_conv_dflt_args(c, tmi, &a);
-  return a.p ? a.p : "";
+/* The call of bridge callee `tmi` on `self_arg`. A method with optional
+   parameters reads each default into a temporary first, in declaration
+   order (C fixes no order among a call's arguments), and the callee's name
+   is taken after them (mc_method answers from a small rotating pool the
+   defaults' own calls draw on). */
+static void bridge_call_text(Compiler *c, int tmi, const char *self_arg, Buf *out) {
+  Scope *m = &c->scopes[tmi];
+  if (!m->nparams) {
+    buf_printf(out, "%s(%s%s)", mc_method(c, m), self_arg, bridge_blk_arg(c, tmi));
+    return;
+  }
+  int t = ++g_tmp;
+  Buf d; memset(&d, 0, sizeof d);
+  for (int i = 0; i < m->nparams; i++) {
+    buf_printf(&d, "__auto_type _bd%d_%d = ", t, i);
+    emit_arg_or_default(c, m, i, -1, &d);
+    buf_puts(&d, "; ");
+  }
+  const char *fn = mc_method(c, m);
+  buf_printf(out, "({ %s%s(%s", d.p ? d.p : "", fn, self_arg);
+  for (int i = 0; i < m->nparams; i++) buf_printf(out, ", _bd%d_%d", t, i);
+  buf_printf(out, "%s); })", bridge_blk_arg(c, tmi));
+  free(d.p);
 }
 /* The receiver a conversion bridge hands method `tmi` of class `callee`:
    the object as a pointer to its struct, or boxed for a method that takes
@@ -17086,8 +17102,7 @@ static void emit_conv_bridge(Compiler *c, Buf *b, const char *mname, TyKind want
       Buf call; memset(&call, 0, sizeof call);
       char self_arg[128];
       conv_bridge_self(c, tmi, callee, self_arg, sizeof self_arg);
-      buf_printf(&call, "%s(%s%s)", mc_method(c, &c->scopes[tmi]),
-                 self_arg, bridge_call_args(c, tmi));
+      bridge_call_text(c, tmi, self_arg, &call);
       buf_printf(b, "    case %d: %sreturn sp_obj_to_int_answer(cls_id, ", i, with_ok ? "*ok = 1; " : "");
       emit_boxed_ret_call(c, &c->scopes[tmi], call.p, b);
       buf_puts(b, ");\n");
@@ -17099,7 +17114,7 @@ static void emit_conv_bridge(Compiler *c, Buf *b, const char *mname, TyKind want
       char self_arg[128];
       conv_bridge_self(c, tmi, callee, self_arg, sizeof self_arg);
       Buf cb; memset(&cb, 0, sizeof cb);
-      buf_printf(&cb, "%s(%s%s)", mc_method(c, m), self_arg, bridge_call_args(c, tmi));
+      bridge_call_text(c, tmi, self_arg, &cb);
       const char *call = cb.p;
       buf_printf(b, "    case %d: ", i);
       if (repr_method_ret_is_handle(m) ||
@@ -17118,10 +17133,11 @@ static void emit_conv_bridge(Compiler *c, Buf *b, const char *mname, TyKind want
     int oret = method_ret_is_oint(&c->scopes[tmi]);
     char self_arg[128];
     conv_bridge_self(c, tmi, callee, self_arg, sizeof self_arg);
-    buf_printf(b, "    case %d: %sreturn %s%s(%s%s)%s;\n",
-               i, with_ok ? "*ok = 1; " : "", oret ? "sp_oint_arg(" : "",
-               mc_method(c, &c->scopes[tmi]),
-               self_arg, bridge_call_args(c, tmi), oret ? ")" : "");
+    Buf cl; memset(&cl, 0, sizeof cl);
+    bridge_call_text(c, tmi, self_arg, &cl);
+    buf_printf(b, "    case %d: %sreturn %s%s%s;\n",
+               i, with_ok ? "*ok = 1; " : "", oret ? "sp_oint_arg(" : "", cl.p, oret ? ")" : "");
+    free(cl.p);
   }
   buf_printf(b, "    default: %s\n  }\n}\n", dflt);
 }
@@ -17159,18 +17175,23 @@ static int kconv_row_wanted(Compiler *c, int w) {
   return w == 5 ? c->uses_kw_to_hash : w == 6 ? c->uses_blk_conv : w == 7 ? c->uses_re_conv :
          w == 8 ? c->uses_rat_conv : (w < 4 && c->uses_kconv) || (w == 0 && c->uses_rat_conv);
 }
+/* The receiver the Kernel#Integer / #Float bridge hands method `tmi` of
+   class `callee`: boxed for a method that takes its self boxed (one a
+   reopened Numeric or Object defines, inherited by a program Numeric too),
+   else the struct (by value for a value object) */
+static void kconv_self(Compiler *c, int tmi, int callee, char *out, size_t n) {
+  if (repr_self_boxed(c, tmi)) snprintf(out, n, "sp_box_obj(p, cls_id)");
+  else snprintf(out, n, "%s(sp_%s *)p", comp_ty_value_obj(c, ty_object(callee)) ? "*" : "", c->classes[callee].c_name);
+}
 static void emit_kconv_row(Compiler *c, int i, int w, int *rows, Buf *b) {
   int tmi = -1;
   int callee = conv_bridge_callee(c, i, kconv_name(w), TY_UNKNOWN, 1, &tmi);
   if (callee < 0) return;
   if ((*rows)++ == 0) buf_printf(b, "    case %d: switch (which) {\n", i);
   Buf call; memset(&call, 0, sizeof call);
-  if (repr_self_boxed(c, tmi))
-    buf_printf(&call, "%s(sp_box_obj(p, cls_id)%s)", mc_method(c, &c->scopes[tmi]), bridge_call_args(c, tmi));
-  else
-    buf_printf(&call, "%s(%s(sp_%s *)p%s)", mc_method(c, &c->scopes[tmi]),
-               comp_ty_value_obj(c, ty_object(callee)) ? "*" : "", c->classes[callee].c_name,
-               bridge_call_args(c, tmi));
+  char self_arg[160];
+  kconv_self(c, tmi, callee, self_arg, sizeof self_arg);
+  bridge_call_text(c, tmi, self_arg, &call);
   buf_printf(b, "      case %d: if (out) *out = ", w);
   emit_boxed_ret_call(c, &c->scopes[tmi], call.p, b);
   buf_puts(b, "; return 1;\n");
@@ -17203,9 +17224,9 @@ static void emit_kconv_bridge(Compiler *c, Buf *b) {
       if (callee >= 0) {
         if (rows++ == 0) buf_printf(b, "    case %d: switch (which) {\n", i);
         Buf call; memset(&call, 0, sizeof call);
-        buf_printf(&call, "%s(%s(sp_%s *)p%s)", mc_method(c, &c->scopes[tmi]),
-                   comp_ty_value_obj(c, ty_object(callee)) ? "*" : "", c->classes[callee].c_name,
-                   bridge_call_args(c, tmi));
+        char self_arg[160];
+        kconv_self(c, tmi, callee, self_arg, sizeof self_arg);
+        bridge_call_text(c, tmi, self_arg, &call);
         buf_puts(b, "      case 4: if (out) *out = ");
         emit_boxed_ret_call(c, &c->scopes[tmi], call.p, b);
         buf_puts(b, "; return 1;\n");
