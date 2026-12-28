@@ -18,9 +18,18 @@ build)
   say "build ok"; ccache -s | head -5; cd ..; tar -c src | zstd -T0 -3 -q -o tree.tar.zst && ls -la tree.tar.zst;;
 unpack) tar --zstd -xf tree.tar.zst && rm tree.tar.zst;;
 suite-*)
-  IFS=- read -r _ k n <<< "$1"; cd src || exit 1; goal=test-corpus; [ "$k" = 1 ] && goal=test   # (the first runs the C-side legs too)
-  timeout 80m make -k -j"$J" CC=clang OPT=-O0 TEST_LD=lld "$goal" TEST_SHARD="$k/$n" > "$L/test" 2>&1 < /dev/null; rc=$?
-  say "$goal $k/$n exit $rc: $(grep -a '^Tests: ' "$L/test" | tail -1)"; failures "$L/test"; exit $rc;;
+  IFS=- read -r _ k n <<< "$1"; cd src || exit 1
+  timeout 80m make -k -j"$J" CC=clang OPT=-O0 TEST_LD=lld test-corpus TEST_SHARD="$k/$n" > "$L/test" 2>&1 < /dev/null; rc=$?
+  say "corpus $k/$n exit $rc: $(grep -a '^Tests: ' "$L/test" | tail -1)"; failures "$L/test"; exit $rc;;
+legs-*)
+  # what `make test` runs beside the corpus: the prerequisites of `test` and `test-run`, every n-th
+  IFS=- read -r _ k n <<< "$1"; cd src || exit 1
+  make -pnq CC=clang test-run 2>/dev/null | sed -nE 's/^(test|test-run): //p' | tr ' ' '\n' | grep -E '^[a-z0-9-]+$' | grep -vx 'test-corpus-summary' | sort -u > "$L/legs"
+  [ "$(wc -l < "$L/legs")" -ge 40 ] || { say "FAIL: only $(wc -l < "$L/legs") legs found"; exit 1; }
+  mine=$(awk -v k="$k" -v n="$n" 'NR % n == k % n' "$L/legs")
+  timeout 60m make -k -j"$J" CC=clang OPT=-O0 TEST_LD=lld $mine 2>&1 < /dev/null | while IFS= read -r l; do printf '%(%T)T %s\n' -1 "$l"; done > "$L/legs.out"; rc=${PIPESTATUS[0]}
+  say "legs $k/$n exit $rc: $(wc -w <<< "$mine") of $(wc -l < "$L/legs"):" $mine; echo $mine; sed 's/^[0-9:]* //' "$L/legs.out" > "$L/legs.plain"; failures "$L/legs.plain"
+  grep -aE 'pass|PASS|: ok' "$L/legs.out" | tail -60 | cut -c1-150; exit $rc;;
 props)
   # (these compile for long and run for a moment: cc is clang without optimization; what fails so runs again with the plain cc)
   mkdir -p shim; printf '%s\n' '#!/bin/bash' 'a=(); for x in "$@"; do case "$x" in -O|-O[123s]) a+=(-O0);; *) a+=("$x");; esac; done; exec /usr/bin/clang "${a[@]}"' > shim/cc; chmod +x shim/cc
@@ -31,14 +40,15 @@ props)
     [[ $t =~ ^[a-z0-9_-]+$ ]] && timeout 30m make -k -j"$J" CC=clang "$t" > "$L/props.$t" 2>&1 < /dev/null && say "$t passes with optimization" && continue
     bad=1; say "FAIL $t"; grep -aE 'FAIL|\*\*\*' "$L/props.$t" 2>/dev/null | sort -u | head -10
   done; exit $bad;;
-packages)
-  cd src || exit 1; export O=$(mktemp -d)
+packages-*)
+  IFS=- read -r _ k n <<< "$1"; cd src || exit 1; ls packages/*/test/*.rb | awk -v k="$k" -v n="$n" 'NR % n == k % n' > "$L/programs"; export O=$(mktemp -d)
   one() { f=$1; e=$f.expected; [ -e "$e" ] || e=${f%.rb}.expected; [ -e "$e" ] || exit 0; o=$O/${f//\//_}
     if ! bin/spinel "$f" -o "$o" >/dev/null 2>&1; then echo "$f:COMPILE"; elif ! { [ -e "$f.args" ] && eval "a=($(cat "$f.args"))" || a=(); i=/dev/null; [ -e "$f.stdin" ] && i=$f.stdin; timeout 60 "$o" "${a[@]}" 2>/dev/null <"$i"; } | cmp -s - "$e"; then echo "$f:DIFF"; else echo ok; fi; rm -f "$o"; }
   export -f one; mkdir -p ../shim; printf '%s\n' '#!/bin/bash' 'a=(); for x in "$@"; do case "$x" in -O|-O[123s]) a+=(-O0);; *) a+=("$x");; esac; done; exec /usr/bin/clang "${a[@]}"' > ../shim/cc; chmod +x ../shim/cc; PATH=$W/shim:$PATH
-  ls packages/*/test/*.rb | xargs -P "$J" -I{} bash -c 'one {}' > "$L/packages"
+  < "$L/programs" xargs -P "$J" -I{} bash -c 'one {}' > "$L/packages"
   bad=""; for f in $(grep -v '^ok' "$L/packages" | sort | sed 's/:[A-Z]*$//'); do r=$(one "$f"); [ "$r" = ok ] || bad="$bad $r"; done
-  say "$(ls packages/*/test/*.rb | wc -l) package programs, $(grep -c '^ok' "$L/packages") ok at once; not passing:${bad:- none}"
+  say "$(wc -l < "$L/programs") package programs, $(grep -c '^ok' "$L/packages") ok at once; not passing:${bad:- none}"
+  [ "$k" = 1 ] || { [ -z "$bad" ]; exit; }
   bash tools/refusals.sh > "$L/refusals" 2>&1; rc=$?; say "$(tail -1 "$L/refusals")"; [ -z "$bad" ] && [ $rc = 0 ];;
 fluxpinel)
   cd src || exit 1; { make -C fluxpinel libs && make -j"$J" -C fluxpinel all; } > "$L/flux.build" 2>&1 || { say "FLUXPINEL BUILD FAILED"; tail -20 "$L/flux.build"; exit 1; }
