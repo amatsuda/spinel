@@ -1,0 +1,51 @@
+#!/bin/bash
+# check.sh STEP: one step of the workflow, run in the workspace: the tree under test is src/, the logs go to logs/.
+set -o pipefail
+export LANG=C.UTF-8 LC_ALL=C.UTF-8; W=$PWD; L=$W/logs; J=$(nproc); mkdir -p "$L"; t0=$SECONDS
+say() { echo "$1 ($((SECONDS - t0)) s)" | tee -a "$GITHUB_STEP_SUMMARY"; }
+failures() { grep -aE '^(FAIL|ERROR|ERR)[: ]|: FAIL$|^make(\[[0-9]+\])?: \*\*\*' "$1" | sort -u | head -60 | tee -a "$GITHUB_STEP_SUMMARY"; }
+case "$1" in
+packages-install)
+  sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq clang lld ccache zstd libssl-dev zlib1g-dev \
+    libffi-dev libgmp-dev libsqlite3-dev sqlite3 > "$L/apt" 2>&1 || { tail -20 "$L/apt"; exit 1; }
+  gem install --no-document ffi > "$L/gem" 2>&1 || { tail -5 "$L/gem"; exit 1; }
+  git config --global user.name check; git config --global user.email check@localhost; git config --global init.defaultBranch master
+  clang --version | head -1; ruby -v; nproc; free -g | sed -n 2p; df -h . | tail -1;;
+build)
+  export CCACHE_DIR=$W/ccache CCACHE_MAXSIZE=500M; cd src || exit 1; echo "commit $(git rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
+  make deps > "$L/deps" 2>&1 || { tail -5 "$L/deps"; exit 1; }
+  make -j"$J" CC="ccache clang" > "$L/build" 2>&1 || { say "BUILD FAILED"; grep 'error:' "$L/build" | head -20; tail -5 "$L/build"; exit 1; }
+  say "build ok"; ccache -s | head -5; cd ..; tar -c src | zstd -T0 -3 -q -o tree.tar.zst && ls -la tree.tar.zst;;
+unpack) tar --zstd -xf tree.tar.zst && rm tree.tar.zst;;
+suite-*)
+  IFS=- read -r _ k n <<< "$1"; cd src || exit 1; goal=test-corpus; [ "$k" = 1 ] && goal=test   # (the first runs the C-side legs too)
+  timeout 80m make -k -j"$J" CC=clang OPT=-O0 TEST_LD=lld "$goal" TEST_SHARD="$k/$n" > "$L/test" 2>&1 < /dev/null; rc=$?
+  say "$goal $k/$n exit $rc: $(grep -a '^Tests: ' "$L/test" | tail -1)"; failures "$L/test"; exit $rc;;
+props)
+  # (these compile for long and run for a moment: cc is clang without optimization; what fails so runs again with the plain cc)
+  mkdir -p shim; printf '%s\n' '#!/bin/bash' 'a=(); for x in "$@"; do case "$x" in -O|-O[123s]) a+=(-O0);; *) a+=("$x");; esac; done; exec /usr/bin/clang "${a[@]}"' > shim/cc; chmod +x shim/cc
+  cd src || exit 1; PATH=$W/shim:$PATH timeout 60m make -k -j"$J" CC=clang gate-props 2>&1 < /dev/null | while IFS= read -r l; do printf '%(%T)T %s\n' -1 "$l"; done > "$L/props"; rc=${PIPESTATUS[0]}
+  say "gate-props exit $rc"; [ "$rc" = 0 ] && exit 0
+  bad=0; again=$(sed 's/^[0-9:]* //' "$L/props" | sed -nE 's/^make(\[[0-9]+\])?: \*\*\* (\[[^]]*: )?([^] ]+)\]?.*/\3/p' | grep -vx gate-props | sort -u); [ -n "$again" ] || bad=1
+  for t in $again; do
+    [[ $t =~ ^[a-z0-9_-]+$ ]] && timeout 30m make -k -j"$J" CC=clang "$t" > "$L/props.$t" 2>&1 < /dev/null && say "$t passes with optimization" && continue
+    bad=1; say "FAIL $t"; grep -aE 'FAIL|\*\*\*' "$L/props.$t" 2>/dev/null | sort -u | head -10
+  done; exit $bad;;
+packages)
+  cd src || exit 1; export O=$(mktemp -d)
+  one() { f=$1; e=$f.expected; [ -e "$e" ] || e=${f%.rb}.expected; [ -e "$e" ] || exit 0; o=$O/${f//\//_}
+    if ! bin/spinel "$f" -o "$o" >/dev/null 2>&1; then echo "$f:COMPILE"; elif ! { [ -e "$f.args" ] && eval "a=($(cat "$f.args"))" || a=(); i=/dev/null; [ -e "$f.stdin" ] && i=$f.stdin; timeout 60 "$o" "${a[@]}" 2>/dev/null <"$i"; } | cmp -s - "$e"; then echo "$f:DIFF"; else echo ok; fi; rm -f "$o"; }
+  export -f one; mkdir -p ../shim; printf '%s\n' '#!/bin/bash' 'a=(); for x in "$@"; do case "$x" in -O|-O[123s]) a+=(-O0);; *) a+=("$x");; esac; done; exec /usr/bin/clang "${a[@]}"' > ../shim/cc; chmod +x ../shim/cc; PATH=$W/shim:$PATH
+  ls packages/*/test/*.rb | xargs -P "$J" -I{} bash -c 'one {}' > "$L/packages"
+  bad=""; for f in $(grep -v '^ok' "$L/packages" | sort | sed 's/:[A-Z]*$//'); do r=$(one "$f"); [ "$r" = ok ] || bad="$bad $r"; done
+  say "$(ls packages/*/test/*.rb | wc -l) package programs, $(grep -c '^ok' "$L/packages") ok at once; not passing:${bad:- none}"
+  bash tools/refusals.sh > "$L/refusals" 2>&1; rc=$?; say "$(tail -1 "$L/refusals")"; [ -z "$bad" ] && [ $rc = 0 ];;
+fluxpinel)
+  cd src || exit 1; { make -C fluxpinel libs && make -j"$J" -C fluxpinel all; } > "$L/flux.build" 2>&1 || { say "FLUXPINEL BUILD FAILED"; tail -20 "$L/flux.build"; exit 1; }
+  cd fluxpinel && ruby test/run.rb build/fluxpinel test/m2 test/m3 > "$L/flux" 2>&1 < /dev/null; rc=$?; say "fluxpinel: $(tail -1 "$L/flux")"; grep '^NG' "$L/flux"; exit $rc;;
+table-*)
+  IFS=- read -r _ k n <<< "$1"; cd src || exit 1; ls test/*.rb packages/*/test/*.rb benchmark/*.rb | awk -v k="$k" -v n="$n" 'NR % n == k % n' > "$L/programs"
+  METHOD_TABLE_CHECK_JOBS=$J tools/method_table_check.sh -q --list "$L/programs" > "$L/table" 2>&1; rc=$?
+  grep -a 'method-table-check:' "$L/table" | tail -20; say "$(tail -1 "$L/table")"; exit $rc;;
+*) echo "unknown step: $1"; exit 2;;
+esac
