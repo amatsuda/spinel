@@ -57,5 +57,9 @@ table-*)
   IFS=- read -r _ k n <<< "$1"; cd src || exit 1; ls test/*.rb packages/*/test/*.rb benchmark/*.rb | awk -v k="$k" -v n="$n" 'NR % n == k % n' > "$L/programs"
   METHOD_TABLE_CHECK_JOBS=$J tools/method_table_check.sh -q --list "$L/programs" > "$L/table" 2>&1; rc=$?
   grep -a 'method-table-check:' "$L/table" | tail -20; say "$(tail -1 "$L/table")"; exit $rc;;
+plan)
+  # the call decisions inference and codegen must agree on, over the corpus (the project's gate runs it before a merge)
+  cd src || exit 1; PLAN_CHECK_JOBS=$J timeout 80m make CC=clang plan-check-test > "$L/plan" 2>&1 < /dev/null; rc=$?
+  say "plan-check exit $rc: $(tail -1 "$L/plan" | cut -c1-300)"; [ $rc = 0 ] || grep -a 'plan-check' "$L/plan" | tail -40 | cut -c1-300 | tee -a "$GITHUB_STEP_SUMMARY"; exit $rc;;
 *) echo "unknown step: $1"; exit 2;;
 esac
