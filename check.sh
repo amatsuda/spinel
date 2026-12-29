@@ -60,6 +60,6 @@ table-*)
 plan)
   # the call decisions inference and codegen must agree on, over the corpus (the project's gate runs it before a merge)
   cd src || exit 1; PLAN_CHECK_JOBS=$J timeout 80m make CC=clang plan-check-test > "$L/plan" 2>&1 < /dev/null; rc=$?
-  say "plan-check exit $rc: $(tail -1 "$L/plan" | cut -c1-300)"; [ $rc = 0 ] || grep -a 'plan-check' "$L/plan" | tail -40 | cut -c1-300 | tee -a "$GITHUB_STEP_SUMMARY"; exit $rc;;
+  say "plan-check exit $rc: $(tail -1 "$L/plan" | cut -c1-300)"; [ $rc = 0 ] || grep -aE '^[^ ]+\.rb: plan-check' "$L/plan" | head -40 | cut -c1-300 | tee -a "$GITHUB_STEP_SUMMARY"; exit $rc;;
 *) echo "unknown step: $1"; exit 2;;
 esac
