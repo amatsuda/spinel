@@ -27,6 +27,22 @@ tests)
   for t in $CHECK_NAMED; do [[ $t =~ ^[A-Za-z0-9_]+$ ]] || exit 2; if [ -e "test/$t.rb" ]; then r="$r $t"; g="$g build/test-results/$t.ok"; else say "NOTEST: $t"; fi; done
   [ -z "$g" ] || timeout 60m make -k -j"$J" CC=clang OPT=-O0 TEST_LD=lld TEST_RESULT_DIR=build/test-results $g > "$L/test" 2>&1 < /dev/null
   bad=0; for t in $r; do a=$(head -1 "build/test-results/$t.ok" 2>/dev/null); case $a in PASS) say "PASS: $t";; FAIL*|ERR*) bad=1; say "FAIL: $t";; *) bad=1; say "NORESULT: $t"; tail -3 "$L/test";; esac; done; exit $bad;;
+modes)
+  # the tests the commit adds or changes since it left the project's master (or those named), in the two other Integer modes:
+  # the project runs its whole corpus in both before a merge
+  cd src || exit 1; sha=$(git rev-parse HEAD)
+  if [ -n "$CHECK_NAMED" ]; then names=$CHECK_NAMED; else
+    names=$(gh api "repos/matz/spinel/compare/master...$sha" --jq '.files[]|select(.status!="removed")|.filename') || { say "FAIL: no list of the changed files"; exit 1; }
+    names=$(sed -nE 's#^test/([A-Za-z0-9_]+)\.rb(\.expected|\.args|\.stdin)?$#\1#p' <<< "$names" | sort -u); fi
+  bad=0
+  for m in promote wrap; do
+    make -s test-list LIST=run SPINEL_INT_OVERFLOW=$m CC=clang 2>/dev/null > "$L/list.$m"; [ "$(wc -l < "$L/list.$m")" -ge 1000 ] || { say "FAIL: no list of the tests in $m"; exit 1; }
+    r=""; g=""; for t in $names; do [[ $t =~ ^[A-Za-z0-9_]+$ ]] || exit 2; grep -qx "test/$t.rb" "$L/list.$m" && { r="$r $t"; g="$g build/results-$m/$t.ok"; }; done
+    [ -n "$g" ] || { say "$m: none of the changed tests runs in it"; continue; }
+    timeout 40m make -k -j"$J" CC=clang OPT=-O0 TEST_LD=lld SPINEL_INT_OVERFLOW=$m TEST_RESULT_DIR=build/results-$m $g > "$L/modes.$m" 2>&1 < /dev/null
+    n=0; for t in $r; do a=$(head -1 "build/results-$m/$t.ok" 2>/dev/null); case $a in PASS) n=$((n + 1));; *) bad=1; say "FAIL: $t ($m)"; grep -a -A25 -m1 "stdout diff\|error:" "$L/modes.$m" | head -30;; esac; done
+    say "$m: $n of $(wc -w <<< "$r") changed tests pass"
+  done; exit $bad;;
 legs-*)
   # what `make test` runs beside the corpus: the prerequisites of `test` and `test-run`, every n-th
   IFS=- read -r _ k n <<< "$1"; cd src || exit 1
