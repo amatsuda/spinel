@@ -75,7 +75,7 @@ jobs:
         timeout-minutes: 15
       - run: ci/check.sh unpack
       - run: ci/check.sh "$PART"
-        env: { PART: "${{ matrix.part }}", TESTS: "${{ inputs.tests }}" }
+        env: { PART: "${{ matrix.part }}", CHECK_NAMED: "${{ inputs.tests }}" }
       - if: failure()
         uses: actions/upload-artifact@v7
         with: { name: "logs-${{ matrix.part }}", path: logs, retention-days: 7 }

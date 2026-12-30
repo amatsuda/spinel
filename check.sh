@@ -22,11 +22,11 @@ suite-*)
   timeout 80m make -k -j"$J" CC=clang OPT=-O0 TEST_LD=lld test-corpus TEST_SHARD="$k/$n" > "$L/test" 2>&1 < /dev/null; rc=$?
   say "corpus $k/$n exit $rc: $(grep -a '^Tests: ' "$L/test" | tail -1)"; failures "$L/test"; exit $rc;;
 tests)
-  # the tests named in $TESTS, whatever slice holds them
+  # the tests named in $CHECK_NAMED, whatever slice holds them (a variable of the Makefile's, as TESTS, would reach every command)
   cd src || exit 1; r=""; g=""
-  for t in $TESTS; do [[ $t =~ ^[A-Za-z0-9_]+$ ]] || exit 2; if [ -e "test/$t.rb" ]; then r="$r $t"; g="$g build/test-results/$t.ok"; else say "NOTEST: $t"; fi; done
+  for t in $CHECK_NAMED; do [[ $t =~ ^[A-Za-z0-9_]+$ ]] || exit 2; if [ -e "test/$t.rb" ]; then r="$r $t"; g="$g build/test-results/$t.ok"; else say "NOTEST: $t"; fi; done
   [ -z "$g" ] || timeout 60m make -k -j"$J" CC=clang OPT=-O0 TEST_LD=lld TEST_RESULT_DIR=build/test-results $g > "$L/test" 2>&1 < /dev/null
-  bad=0; for t in $r; do a=$(head -1 "build/test-results/$t.ok" 2>/dev/null); [ "$a" = PASS ] && say "PASS: $t" || { bad=1; say "FAIL: $t"; }; done; exit $bad;;
+  bad=0; for t in $r; do a=$(head -1 "build/test-results/$t.ok" 2>/dev/null); case $a in PASS) say "PASS: $t";; FAIL*|ERR*) bad=1; say "FAIL: $t";; *) bad=1; say "NORESULT: $t"; tail -3 "$L/test";; esac; done; exit $bad;;
 legs-*)
   # what `make test` runs beside the corpus: the prerequisites of `test` and `test-run`, every n-th
   IFS=- read -r _ k n <<< "$1"; cd src || exit 1
