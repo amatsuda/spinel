@@ -119,7 +119,8 @@ static inline void comp_touch_class(int idx) {
 }
 extern int imemo_dep_on;   /* an inference that records what it reads is open */
 #define IMEMO_STEP_DEPS 512   /* the owners a step (imemo_step_open) lists, at most */
-#define IMEMO_DEPS_MAX 16   /* the owners one kept answer lists; more leave it program-wide */
+#define IMEMO_DEPS_MAX 16   /* the owners a kept answer lists inline, and a sub-record (imemo_sub_close) answers; more leave that the program's */
+#define IMEMO_REC_DEPS 128   /* the owners an inference's record lists, and a kept answer keeps; more leave it program-wide */
 void imemo_dep_scope(int idx);
 void imemo_dep_class(int idx);
 void imemo_dep_global(void);

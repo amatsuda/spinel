@@ -191,9 +191,29 @@ void infer_memo_recursion_cut(void) { g_imemo_recursion_cuts++; }
    its asker's, kept or computed. */
 #define IMEMO_DEPS IMEMO_DEPS_MAX
 #define IMEMO_REC_MAX 4096   /* (an inference this deep is a chain of that many links) */
-typedef struct { unsigned long at; int n; int dep[IMEMO_DEPS]; } ImemoDeps;
+/* A kept answer's owners: dep[0..n) (n < 0: the program), the first IMEMO_DEPS
+   inline, the rest in `more` (IMEMO_REC_DEPS at most, imemo_deps_set). A call
+   with many candidate methods reads a scope per candidate; listed past
+   sixteen as the program's, its answer went at the next pass boundary, and
+   came back the same: a third of a large program's misses were such answers. */
+typedef struct { unsigned long at; int n; int dep[IMEMO_DEPS]; int *more; int more_cap; } ImemoDeps;
+static inline int imemo_dep_at(const ImemoDeps *d, int i) { return i < IMEMO_DEPS ? d->dep[i] : d->more[i - IMEMO_DEPS]; }
+static void imemo_deps_set(ImemoDeps *d, unsigned long at, const int *dep, int n) {
+  d->at = at; d->n = n;
+  if (n <= 0) return;
+  memcpy(d->dep, dep, sizeof(int) * (size_t)(n > IMEMO_DEPS ? IMEMO_DEPS : n));
+  if (n <= IMEMO_DEPS) return;
+  int k = n - IMEMO_DEPS;
+  if (k > d->more_cap) {
+    int *m = realloc(d->more, sizeof(int) * (size_t)k);
+    if (!m) { d->n = -1; return; }   /* (the memo is an optimization: the answer is the program's) */
+    d->more = m; d->more_cap = k;
+  }
+  memcpy(d->more, dep + IMEMO_DEPS, sizeof(int) * (size_t)k);
+}
+static void imemo_deps_free(ImemoDeps *d, int cap) { for (int i = 0; d && i < cap; i++) free(d[i].more); }
 static ImemoDeps *g_imemo_deps = NULL;
-typedef struct { int n; int dep[IMEMO_DEPS]; } ImemoRec;
+typedef struct { int n; int dep[IMEMO_REC_DEPS]; } ImemoRec;
 static ImemoRec g_imemo_rec[IMEMO_REC_MAX];
 static int g_imemo_rec_n;
 int imemo_dep_on;
@@ -201,15 +221,15 @@ int imemo_dep_on;
    method's whole derivation reads more than one answer does. Past the
    record's own IMEMO_DEPS they go on in g_step_more. */
 static ImemoRec *g_step_rec;
-static int g_step_more[IMEMO_STEP_DEPS - IMEMO_DEPS], g_step_more_n;
+static int g_step_more[IMEMO_STEP_DEPS - IMEMO_REC_DEPS], g_step_more_n;
 static void imemo_rec_add(ImemoRec *r, int key) {
   if (r->n < 0) return;
   if (key == -1) { r->n = -1; return; }
   for (int i = 0; i < r->n; i++) if (r->dep[i] == key) return;
-  if (r->n == IMEMO_DEPS) {
+  if (r->n == IMEMO_REC_DEPS) {
     if (r != g_step_rec) { r->n = -1; return; }
     for (int i = 0; i < g_step_more_n; i++) if (g_step_more[i] == key) return;
-    if (g_step_more_n == IMEMO_STEP_DEPS - IMEMO_DEPS) { r->n = -1; return; }
+    if (g_step_more_n == IMEMO_STEP_DEPS - IMEMO_REC_DEPS) { r->n = -1; return; }
     g_step_more[g_step_more_n++] = key;
     return;
   }
@@ -334,7 +354,7 @@ static int imemo_deps_hold(int id) {
      from before it stands again after it, but not inside it, and one made inside it is kept for no later tree) */
   if ((g_nt_probe_depth > 0 ? comp_global_ver : g_cver.global_real_ver) > d->at) return 0;
   for (int i = 0; i < d->n; i++)
-    if (imemo_owner_ver(d->dep[i]) > d->at) return 0;
+    if (imemo_owner_ver(imemo_dep_at(d, i)) > d->at) return 0;
   return 1;
 }
 int imemo_owners_stand(const int *dep, int n, unsigned long at) {
@@ -384,9 +404,11 @@ int imemo_sub_close(int rec, int *dep) {
   ImemoRec r = g_imemo_rec[rec];
   g_imemo_rec_n = rec;
   imemo_dep_on = g_imemo_rec_n > 0;
-  if (r.n > 0) memcpy(dep, r.dep, sizeof(int) * (size_t)r.n);
+  /* (the caller's buffer holds IMEMO_DEPS_MAX: more are the program's to it, and all join the record above) */
+  int n = r.n > IMEMO_DEPS_MAX ? -1 : r.n;
+  if (n > 0) memcpy(dep, r.dep, sizeof(int) * (size_t)n);
   imemo_deps_join(r.dep, r.n);
-  return r.n;
+  return n;
 }
 /* See compiler.h. */
 void imemo_deps_join(const int *dep, int n) {
@@ -400,7 +422,7 @@ static void imemo_rec_merge(int id) {
   ImemoRec *r = &g_imemo_rec[g_imemo_rec_n - 1];
   const ImemoDeps *d = &g_imemo_deps[id];
   if (d->n < 0) { r->n = -1; return; }
-  for (int i = 0; i < d->n; i++) imemo_rec_add(r, d->dep[i]);
+  for (int i = 0; i < d->n; i++) imemo_rec_add(r, imemo_dep_at(d, i));
 }
 /* The builtin-only answers (an_builtin_answer) keep no entry in the memo
    above, so a subtree under a call whose builtin answer is asked was
@@ -434,6 +456,7 @@ static int bomemo_grow(int id, int count) {
   if (nd) g_bomemo_deps = nd;
   if (!ns || !nr || !nv || !nd) return 0;
   memset(g_bomemo_stamp + g_bomemo_cap, 0, sizeof(unsigned) * (size_t)(ncap - g_bomemo_cap));
+  memset(g_bomemo_deps + g_bomemo_cap, 0, sizeof(ImemoDeps) * (size_t)(ncap - g_bomemo_cap));
   g_bomemo_cap = ncap;
   return 1;
 }
@@ -457,7 +480,7 @@ static int prmemo_grow(int id, int count) {
   PureMemo *np = realloc(g_prmemo, sizeof(PureMemo) * (size_t)ncap);
   if (!np) return 0;
   g_prmemo = np;
-  for (int i = g_prmemo_cap; i < ncap; i++) g_prmemo[i].stamp = 0;
+  for (int i = g_prmemo_cap; i < ncap; i++) { g_prmemo[i].stamp = 0; g_prmemo[i].deps.more = NULL; g_prmemo[i].deps.more_cap = 0; }
   g_prmemo_cap = ncap;
   return 1;
 }
@@ -18937,7 +18960,7 @@ TyKind infer_type(Compiler *c, int id) {
       if (g_imemo_rec_n > 0) {
         ImemoRec *r = &g_imemo_rec[g_imemo_rec_n - 1];
         const ImemoDeps *d = &g_bomemo_deps[id];
-        if (d->n < 0) r->n = -1; else for (int i = 0; i < d->n; i++) imemo_rec_add(r, d->dep[i]);
+        if (d->n < 0) r->n = -1; else for (int i = 0; i < d->n; i++) imemo_rec_add(r, imemo_dep_at(d, i));
       }
       return g_bomemo_val[id];
     }
@@ -18990,14 +19013,15 @@ TyKind infer_type(Compiler *c, int id) {
       if (g_imemo_rec_n > 0) {
         ImemoRec *r = &g_imemo_rec[g_imemo_rec_n - 1];
         const ImemoDeps *d = &g_prmemo[id].deps;
-        if (d->n < 0) r->n = -1; else for (int i = 0; i < d->n; i++) imemo_rec_add(r, d->dep[i]);
+        if (d->n < 0) r->n = -1; else for (int i = 0; i < d->n; i++) imemo_rec_add(r, imemo_dep_at(d, i));
       }
       return g_prmemo[id].val;
     }
   }
   int kept = 0;
   TyKind kept_t = TY_UNKNOWN;
-  ImemoDeps kept_d = { 0, 0, {0} };
+  /* (a copy of the kept answer's owners, which the store below may write over) */
+  struct { unsigned long at; int n; int dep[IMEMO_REC_DEPS]; } kept_d = { 0, 0, {0} };
   if (memo_ok && id < g_imemo_cap) {
     unsigned st = g_imemo_stamp[id];
     if (st == g_imemo_gen || (g_imemo_mode == IMEMO_ROUND && !in_probe && st >= g_imemo_clean)) {
@@ -19017,7 +19041,9 @@ TyKind infer_type(Compiler *c, int id) {
         }
         imemo_rec_merge(id); return g_imemo_val[id];
       }
-      kept = 1; kept_t = g_imemo_val[id]; kept_d = g_imemo_deps[id];
+      kept = 1; kept_t = g_imemo_val[id];
+      kept_d.at = g_imemo_deps[id].at; kept_d.n = g_imemo_deps[id].n;
+      for (int i = 0; i < (kept_d.n > 0 ? kept_d.n : 0); i++) kept_d.dep[i] = imemo_dep_at(&g_imemo_deps[id], i);
     }
   }
   /* the record of this inference: what it reads, noted by the lookups */
@@ -19043,9 +19069,11 @@ TyKind infer_type(Compiler *c, int id) {
   TyKind t = infer_uncached(c, id);
   c->an.yvt_unify_all = all_was; c->an.yvt_poly_join = pj_was;
   g_infer_depth--;
-  ImemoRec rec = { -1, {0} };
+  ImemoRec rec;
+  rec.n = -1;
   if (rec_i >= 0) {
-    rec = g_imemo_rec[rec_i];
+    rec.n = g_imemo_rec[rec_i].n;
+    if (rec.n > 0) memcpy(rec.dep, g_imemo_rec[rec_i].dep, sizeof(int) * (size_t)rec.n);
     g_imemo_rec_n = rec_i;
     imemo_dep_on = g_imemo_rec_n > 0;
     /* the owners join the asker's */
@@ -19122,9 +19150,7 @@ TyKind infer_type(Compiler *c, int id) {
     g_bomemo_stamp[id] = g_bomemo_gen;
     g_bomemo_recv[id] = an_bo_recv;
     g_bomemo_val[id] = t;
-    ImemoDeps *d = &g_bomemo_deps[id];
-    d->at = at0; d->n = rec.n;
-    for (int i = 0; i < (rec.n > 0 ? rec.n : 0); i++) d->dep[i] = rec.dep[i];
+    imemo_deps_set(&g_bomemo_deps[id], at0, rec.dep, rec.n);
   }
   if (pr_ok && cuts0 == g_imemo_recursion_cuts && edits == g_prmemo_edits &&
       edits == infer_memo_edits(c) + (unsigned long)comp_table_gen + (unsigned long)comp_vis_gen +
@@ -19132,8 +19158,7 @@ TyKind infer_type(Compiler *c, int id) {
       prmemo_grow(id, c->nt->count)) {
     PureMemo *m = &g_prmemo[id];
     m->stamp = g_prmemo_gen; m->val = t;
-    m->deps.at = at0; m->deps.n = rec.n;
-    for (int i = 0; i < (rec.n > 0 ? rec.n : 0); i++) m->deps.dep[i] = rec.dep[i];
+    imemo_deps_set(&m->deps, at0, rec.dep, rec.n);
   }
   /* memo_ok still holds here: every mode section inside infer_uncached
      restores its flag before returning, so t is the mode-free answer.
@@ -19154,6 +19179,7 @@ TyKind infer_type(Compiler *c, int id) {
       if (!nstamp || !nval || !ndeps) return t;
       memset(g_imemo_stamp + g_imemo_cap, 0,
              sizeof(unsigned) * (size_t)(ncap - g_imemo_cap));
+      memset(g_imemo_deps + g_imemo_cap, 0, sizeof(ImemoDeps) * (size_t)(ncap - g_imemo_cap));
       g_imemo_cap = ncap;
     }
     g_imemo_stamp[id] = g_imemo_gen;
@@ -19162,8 +19188,7 @@ TyKind infer_type(Compiler *c, int id) {
        made itself to one of those owners (its own node's type) is one it has
        to be derived again after, which is what makes the fixpoint's rounds */
     ImemoDeps *d = &g_imemo_deps[id];
-    d->at = at0; d->n = rec.n;
-    for (int i = 0; i < (rec.n > 0 ? rec.n : 0); i++) d->dep[i] = rec.dep[i];
+    imemo_deps_set(d, at0, rec.dep, rec.n);
     if (g_nt_probe_depth > 0 || cuts0 != g_imemo_recursion_cuts) { d->n = -1; d->at = 0; }
   }
   if (kept) {
@@ -19176,7 +19201,7 @@ TyKind infer_type(Compiler *c, int id) {
       /* (the record the kept answer stood on: its owners, their versions,
          the edit count it began at, and the node's own scope) */
       if (getenv("SPINEL_IMEMO_WHY")) {
-        const ImemoDeps *d = &kept_d;
+        const typeof(kept_d) *d = &kept_d;
         int sci = id < c->node_cap ? c->nscope[id] : -1;
         const char *scn = sci >= 0 && sci < c->nscopes && c->scopes[sci].name ? c->scopes[sci].name : "?";
         const char *cn = nt_kind(c->nt, id) == NK_CallNode ? nt_str(c->nt, id, "name") : NULL;
@@ -19304,6 +19329,7 @@ void an_rat_rw_free(Compiler *c) {
 
 void analyze_infer_caches_free(Compiler *c) {
   if (!c) return;
+  imemo_deps_free(g_imemo_deps, g_imemo_cap);
   free(g_imemo_stamp); free(g_imemo_val); free(g_imemo_deps);
   g_imemo_stamp = NULL; g_imemo_val = NULL; g_imemo_deps = NULL;
   g_imemo_cap = 0; g_imemo_gen = 0; g_imemo_clean = 1; g_imemo_edits = 0;
@@ -19312,9 +19338,11 @@ void analyze_infer_caches_free(Compiler *c) {
   free(g_grp); free(g_grp_sc); free(g_grp_scn); free(g_grp_ver); free(g_grp_at);
   g_grp = NULL; g_grp_sc = NULL; g_grp_scn = NULL; g_grp_ver = NULL; g_grp_at = NULL;
   g_grp_n = g_grp_cap = g_grp_sc_cap = 0;
+  imemo_deps_free(g_bomemo_deps, g_bomemo_cap);
   free(g_bomemo_stamp); free(g_bomemo_recv); free(g_bomemo_val); free(g_bomemo_deps);
   g_bomemo_stamp = NULL; g_bomemo_recv = NULL; g_bomemo_val = NULL; g_bomemo_deps = NULL;
   g_bomemo_cap = 0; g_bomemo_gen = 1; g_bomemo_edits = 0;
+  for (int i = 0; i < g_prmemo_cap; i++) free(g_prmemo[i].deps.more);
   free(g_prmemo); g_prmemo = NULL; g_prmemo_cap = 0; g_prmemo_gen = 1; g_prmemo_edits = 0;
   free(g_blv_pin); g_blv_pin = NULL; g_infer_blv_pin = 0; g_blv_pin_cap = 0;
   AnInferCaches *ic = c->an_infer;
