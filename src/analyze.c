@@ -18628,6 +18628,34 @@ static int desugar_rangesub_splat(Compiler *c) {
   return changed;
 }
 
+/* `r.lazy` of an instance of a Range subclass is `r.each.lazy`: a Lazy walks what the blockless each, the Range's call on
+   the instance, answers an Enumerator of. Not where the class has an each or a lazy of its own, which Enumerable's lazy
+   walks or which the call is. */
+static int class_writes_each_or_lazy(Compiler *c, int k) {
+  mtab_enter(c);
+  int own = comp_method_in_chain(c, k, "lazy", NULL) >= 0 || comp_method_in_chain(c, k, "each", NULL) >= 0;
+  mtab_leave(c);
+  return own;
+}
+static int desugar_rangesub_lazy(Compiler *c) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  int changed = 0;
+  if (!c->has_arysub) return 0;
+  NT_FOREACH_KIND(nt, NK_CallNode, id) {
+    if (!nt_name_is(nt, id, SYM_LAZY) || nt_ref(nt, id, "block") >= 0 || nt_safe_nav(nt, id)) continue;
+    int recv = nt_ref(nt, id, "receiver"), an = 0;
+    (void)nt_call_args(nt, id, &an);
+    if (recv < 0 || an) continue;
+    TyKind t = infer_type(c, recv);
+    if (!comp_ty_is_rangesub(c, t) || class_writes_each_or_lazy(c, ty_object_class(t))) continue;
+    int each = te_call(nt, recv, "each", -1, -1);
+    if (each < 0) continue;
+    nt_node_set_ref(nt, id, "receiver", each);
+    changed = 1;
+  }
+  return changed;
+}
+
 /* `for a, b in obj ... end` over an object of the program's whose class
    defines #each is `obj.each { |__for_N_0, __for_N_1| a = __for_N_0;
    b = __for_N_1; ... }`, as CRuby runs it: the body runs as each value is
@@ -38880,6 +38908,7 @@ static const AnFixpointPass an_fp_passes[] = {
   FP_MUT(desugar_display_port, ANPF_NONE),  /* x.display(io) -> (t = x; io.write(t); nil) */
   FP_MUT(desugar_kernel_conv_builtin_owned, ANPF_NONE),  /* Rational(own_ary) -> Rational(own_ary.to_r checked) */
   FP_MUT(desugar_rangesub_splat, ANPF_NONE),  /* *r of a Range subclass instance -> *r.to_a */
+  FP_MUT(desugar_rangesub_lazy, ANPF_NONE),  /* r.lazy of a Range subclass instance -> r.each.lazy */
   FP_MUT(desugar_for_enumerable, ANPF_NONE),  /* for x in obj -> for x in obj.__enum_to_a */
   FP_MUT(desugar_lazy_nilable_local, ANPF_NONE),  /* e = a.lazy.map{}; e = nil if c; e.first -> a flag for the nil */
   FP_MUT(desugar_boxed_lazy_search, ANPF_NONE),  /* lz.find { } -> lz.select { }.first, over a boxed value */
