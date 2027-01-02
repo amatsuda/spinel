@@ -12895,36 +12895,70 @@ static int kernel_inner_def(Compiler *c, int r, int ci, const char *qm) {
   if (oc < 0 || !qm || (ci >= 0 ? ci != comp_core_class(c, CORE_KERNEL) : !rn || builtin_core_class_slot(rn) != CORE_KERNEL)) return 0;
   return elab_kernel_inner(c, qm);
 }
+/* What a method_defined? kin call id (receiver r, method name rn) asks of that the name queried does not decide:
+   found once where the call asks for each name its class may hold (presence_asks), as the answers do not change
+   between the names (the record's moves are watched there) */
+typedef struct {
+  int r, self;      /* the receiver node; on self, or none */
+  int cst;          /* a constant receiver's class (const_node_class_index), -1 for another receiver */
+  int static_ci;    /* ...and the class its instances are of (class_recv_static_ci) */
+  int ci;           /* self's class (cplan_site_self_class), -1 where it does not tell */
+  int own;          /* the program's own class method of rn on ci: the query is not the builtin's */
+  int below;        /* a class below ci may run the site: each asked too */
+} MdQuerySite;
+static void md_query_site(Compiler *c, int id, int r, const char *rn, MdQuerySite *s) {
+  const NodeTable *nt = c->nt;
+  int cst = r >= 0 && nt_is_const_ref_kind(nt_kind(nt, r));
+  s->r = r;
+  s->self = r < 0 || nt_kind(nt, r) == NK_SelfNode;
+  s->cst = cst ? const_node_class_index(c, r) : -1;
+  s->static_ci = cst ? class_recv_static_ci(c, r) : -1;
+  s->ci = -1;
+  s->own = s->below = 0;
+  if (!s->self) return;
+  const Scope *cm = NULL;
+  s->ci = cplan_site_self_class(c, id, &cm);
+  if (s->ci < 0) return;
+  s->own = call_target(c, id, s->ci, rn, CT_CMETHOD, NULL) >= 0;
+  s->below = cm && (cplan_self_list_form(c, cm) & (CSL_DYN | CSL_SPLICE));
+}
 /* Invoke fn for each class whose instance methods a method_defined? kin call
    `id` (receiver `r`, method name `rn`, queried symbol `qm`) may inspect.
    Shared by presence_asks and cplan_presence_list so cell keeping and cell
    reading always agree on the exact same class set. */
-static void md_query_classes(Compiler *c, int id, int r, const char *rn, const char *qm, CtClassFn fn, void *arg) {
+static void md_query_classes_at(Compiler *c, int id, const MdQuerySite *s, const char *qm, CtClassFn fn, void *arg) {
   const NodeTable *nt = c->nt;
+  int r = s->r;
   /* (a constant's class with no method of the name, under a reopened Object that has its own: the query reads
      Object's cells, cplan_method_defined) */
   if (r >= 0 && nt_is_const_ref_kind(nt_kind(nt, r))) {
-    int ci = const_node_class_index(c, r);
+    int ci = s->cst;
     if (object_def_reaches(c, ci, ci < 0 ? nt_str(nt, r, "name") : NULL, qm) || kernel_inner_def(c, r, ci, qm)) fn(c, id, qm, comp_core_class(c, CORE_OBJECT), 0, arg);
+    /* (the class the constant names: class_receiver_instances) */
+    if (s->static_ci >= 0) fn(c, id, qm, s->static_ci, 0, arg);
+    return;
   }
   if (r >= 0 && class_receiver_instances(c, id, r, qm, fn, arg)) return;
-  if (r < 0 || nt_kind(nt, r) == NK_SelfNode) {
-    const Scope *cm = NULL;
-    int ci = cplan_site_self_class(c, id, &cm);
-    if (ci >= 0 && call_target(c, id, ci, rn, CT_CMETHOD, NULL) < 0) {
-      if (cm && (cplan_self_list_form(c, cm) & (CSL_DYN | CSL_SPLICE))) {
+  if (s->self) {
+    if (s->ci >= 0 && !s->own) {
+      if (s->below) {
         int nd = 0;
-        const int *ds = comp_descendants(c, ci, &nd);
-        fn(c, id, qm, ci, 0, arg);
+        const int *ds = comp_descendants(c, s->ci, &nd);
+        fn(c, id, qm, s->ci, 0, arg);
         for (int i = 0; i < nd; i++) fn(c, id, qm, ds[i], 0, arg);
       } else {
-        fn(c, id, qm, ci, 0, arg);
+        fn(c, id, qm, s->ci, 0, arg);
       }
     }
     return;
   }
   /* Dynamic class value (local var, param, etc.): every class whose chain has versions of qm. */
   for (int k = -1; (k = ver_next_class(c, qm, k)) >= 0;) fn(c, id, qm, k, 0, arg);
+}
+static void md_query_classes(Compiler *c, int id, int r, const char *rn, const char *qm, CtClassFn fn, void *arg) {
+  MdQuerySite s;
+  md_query_site(c, id, r, rn, &s);
+  md_query_classes_at(c, id, &s, qm, fn, arg);
 }
 /* The one class whose instance methods a method_defined? kin call on r asks of (md_query_classes): a constant's, or
    self's where no class below it runs the site; -1 for more than one, or one it does not tell */
@@ -13074,13 +13108,15 @@ static void presence_asks(Compiler *c, int id, CtClassFn fn, void *arg) {
      a literal query of that name would. */
   if (!qm && is_method_defined_query(rn)) {
     int r = nt_ref(nt, id, "receiver"), one = md_query_one_class(c, id, r), from = 0;
+    MdQuerySite site;
+    md_query_site(c, id, r, rn, &site);
     if (one >= 0) {
       int n, moved = 0;
       int *ix = ver_names_of_class(c, one, &n);
       ElabStamp st = elab_stamp(c);
       for (int i = 0; i < n && !moved; i++) {
         const char *nm = elab_version_name(c, ix[i]);
-        if (nm && ct_version_named(c, nm)) md_query_classes(c, id, r, rn, nm, fn, arg);
+        if (nm && ct_version_named(c, nm)) md_query_classes_at(c, id, &site, nm, fn, arg);
         /* (an ask that moved the record: the rest of the names one by one) */
         if (!elab_stamp_same(st, elab_stamp(c))) { from = ix[i] + 1; moved = 1; }
       }
@@ -13088,9 +13124,19 @@ static void presence_asks(Compiler *c, int id, CtClassFn fn, void *arg) {
       if (!moved) return;
     }
     else if (md_query_self_classes(c, id, r, rn, fn, arg, &from) && from < 0) return;
+    /* (the site asked again after each move of the record, as a name-by-name ask would) */
+    ElabStamp st = elab_stamp(c);
+    int scopes = c->nscopes;
+    md_query_site(c, id, r, rn, &site);
     for (int i = from; elab_version_name(c, i); i++) {
       const char *nm = elab_version_name(c, i);
-      if (ct_version_read(c, nm)) md_query_classes(c, id, r, rn, nm, fn, arg);
+      if (!ct_version_read(c, nm)) continue;
+      if (!elab_stamp_same(st, elab_stamp(c)) || scopes != c->nscopes) {
+        st = elab_stamp(c);
+        scopes = c->nscopes;
+        md_query_site(c, id, r, rn, &site);
+      }
+      md_query_classes_at(c, id, &site, nm, fn, arg);
     }
     return;
   }
