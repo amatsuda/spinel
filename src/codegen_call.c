@@ -5413,8 +5413,27 @@ void arm_probe_end(Compiler *c, ArmProbe *p, int ok) {
   g_pre = p->pre;
 }
 
+/* CRuby's ArgumentError where the list a send's name is the first of (`send(*args)`) is empty, as a statement; nothing
+   for a name given otherwise. `list[0]` of it is the element type's nil. */
+static void emit_dyn_name_given(Compiler *c, int sym, Buf *b) {
+  const NodeTable *nt = c->nt;
+  if (!nt_int(nt, sym, "dsend_splat_first", 0)) return;
+  int list = nt_ref(nt, sym, "receiver");
+  buf_puts(b, "if (sp_poly_length(");
+  if (nt_kind(nt, list) == NK_LocalVariableWriteNode) {   /* (made by the name, just before: read, not run again) */
+    buf_puts(b, "sp_box_poly_array(");
+    emit_local_ref(c, list, nt_str(nt, list, "name"), b);
+    buf_puts(b, ")");
+  }
+  else emit_boxed(c, list, b);
+  buf_puts(b, ") == 0) sp_raise_cls(\"ArgumentError\", \"no method name given\"); ");
+}
+
 static void emit_dyn_name_sym(Compiler *c, int sym, Buf *b) {
   TyKind st = repr_as_ty(c, sym);
+  int typed = (st == TY_SYMBOL || st == TY_STRING) && nt_int(c->nt, sym, "dsend_splat_first", 0) &&
+              nt_kind(c->nt, nt_ref(c->nt, sym, "receiver")) != NK_LocalVariableWriteNode;
+  if (typed) { buf_puts(b, "({ "); emit_dyn_name_given(c, sym, b); }
   if (st == TY_SYMBOL) emit_expr(c, sym, b);
   else if (st == TY_STRING) {
     buf_puts(b, "sp_sym_intern(");
@@ -5430,10 +5449,12 @@ static void emit_dyn_name_sym(Compiler *c, int sym, Buf *b) {
     buf_printf(b, "({ sp_RbVal _t%d = ", tn); emit_boxed(c, sym, b);
     buf_printf(b, "; sp_sym _y%d; if (_t%d.tag == SP_TAG_SYM) _y%d = (sp_sym)_t%d.v.i; "
                   "else { const char *_n%d = sp_poly_check_str(_t%d); "
-                  "if (!_n%d) sp_raise_cls(\"TypeError\", sp_sprintf(\"%%s is not a symbol nor a string\", sp_poly_inspect(_t%d))); "
-                  "_y%d = sp_sym_intern(_n%d); } _y%d; })",
-               tn, tn, tn, tn, tn, tn, tn, tn, tn, tn, tn);
+                  "if (!_n%d) { ", tn, tn, tn, tn, tn, tn, tn);
+    emit_dyn_name_given(c, sym, b);
+    buf_printf(b, "sp_raise_cls(\"TypeError\", sp_sprintf(\"%%s is not a symbol nor a string\", sp_poly_inspect(_t%d))); } "
+                  "_y%d = sp_sym_intern(_n%d); } _y%d; })", tn, tn, tn, tn);
   }
+  if (typed) buf_puts(b, "; })");
 }
 
 /* The arguments of a computed send whose lookup fails (call), run ahead of the NoMethodError as CRuby evaluates them

@@ -1,0 +1,24 @@
+3
+ArgumentError: no method name given
+[:foo, 1]
+ArgumentError: no method name given
+ArgumentError: no method name given
+ArgumentError: no method name given
+[2]
+ArgumentError: no method name given
+ArgumentError: no method name given
+ArgumentError: no method name given
+3
+ArgumentError: no method name given
+ArgumentError: no method name given
+ArgumentError: no method name given
+2
+ArgumentError: no method name given
+ArgumentError: no method name given
+1
+ArgumentError: no method name given
+3
+ArgumentError: no method name given
+TypeError: nil is not a symbol nor a string
+TypeError: 3 is not a symbol nor a string
+TypeError: nil is not a symbol nor a string
